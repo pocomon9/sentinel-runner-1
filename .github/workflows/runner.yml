@@ -1,0 +1,80 @@
+name: Sentinel Backend Runner
+
+on:
+  schedule:
+    - cron: "0 0,3,6,9,12,15,18,21 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sentinel-runner-1
+  cancel-in-progress: true
+
+jobs:
+  run-backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 135
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install cloudflared
+        run: |
+          curl -L --output cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i cloudflared.deb
+
+      - name: Start server, Quick Tunnel & publish endpoint to NexusPrime1112/sentinel
+        env:
+          PORT: "4455"
+          GITHUB_DATA_REPO: sifihub/sentinel-data
+          GITHUB_TOKEN: ${{ secrets.SIFIHUB_DATA_TOKEN }}
+          NEXUS_PAGES_TOKEN: ${{ secrets.NEXUS_PAGES_TOKEN }}
+        run: |
+          node server/server.mjs > server.log 2>&1 &
+          SERVER_PID=$!
+          sleep 2
+
+          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:4455 > tunnel.log 2>&1 &
+          TUNNEL_PID=$!
+
+          TUNNEL_URL=""
+          for i in $(seq 1 30); do
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' tunnel.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "$TUNNEL_URL" ]; then
+            cat tunnel.log
+            exit 1
+          fi
+
+          echo "LIVE_TUNNEL_URL=$TUNNEL_URL"
+          git clone https://x-access-token:$NEXUS_PAGES_TOKEN@github.com/NexusPrime1112/sentinel.git nexus-frontend
+          cd nexus-frontend
+          RUNNER_KEY="runner-1" TUNNEL_URL="$TUNNEL_URL" REPO_NAME="pocomon9/sentinel-runner-1" node -e "
+            const fs = require('fs');
+            let cur = {};
+            try { cur = JSON.parse(fs.readFileSync('public/api-endpoint.json', 'utf8')); } catch {}
+            const endpoints = (cur.endpoints && typeof cur.endpoints === 'object' && !Array.isArray(cur.endpoints)) ? cur.endpoints : {};
+            endpoints[process.env.RUNNER_KEY] = { apiUrl: process.env.TUNNEL_URL, repo: process.env.REPO_NAME, updatedAt: new Date().toISOString() };
+            const out = { apiUrl: process.env.TUNNEL_URL, runner: process.env.REPO_NAME, updatedAt: new Date().toISOString(), endpoints };
+            fs.writeFileSync('public/api-endpoint.json', JSON.stringify(out, null, 2) + '\n');
+          "
+          git config user.name "Sentinel Runner Bot"
+          git config user.email "pocomon9@users.noreply.github.com"
+          git add public/api-endpoint.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(api): update live endpoint from pocomon9/sentinel-runner-1"
+            git pull --rebase origin main || true
+            git push origin main
+          fi
+          cd ..
+          rm -rf nexus-frontend
+
+          echo "sentinel-runner-1 (pocomon9) active for ~120 minutes..."
+          sleep 7200
+          kill $TUNNEL_PID $SERVER_PID || true
